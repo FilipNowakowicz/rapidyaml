@@ -36,7 +36,7 @@ C4_ALWAYS_INLINE C4_NODISCARD bool emit_scalar_plain_is_docsimilar_(csubstr s) n
     if(s.len >= 3)
     {
         char c = s.str[0];
-        switch(c)
+        switch(c) // NOLINT(*paths*)
         {
         case '-': case '.':
             return s.str[1] == c && s.str[2] == c
@@ -58,7 +58,6 @@ C4_NODISCARD size_t emit_escaped_newlines_(Emitter *em, csubstr s, size_t i)
 {
     RYML_ASSERT_BASIC_(s.len > i);
     RYML_ASSERT_BASIC_(s.str[i] == '\n');
-    //_c4dbgpf("nl@i={} rem=[{}]~~~{}~~~", i, s.sub(i).len, s.sub(i));
     // add an extra newline for each sequence of consecutive
     // newline/whitespace
     em->newl_();
@@ -268,40 +267,55 @@ size_t emit_scalar_squo_esc_squo_(Emitter *em, csubstr s, size_t pos, size_t i)
 {
     RYML_ASSERT_BASIC_(i < s.len);
     RYML_ASSERT_BASIC_(s[i] == '\'');
-    ++i;
-    RYML_ASSERT_BASIC_(pos <= i);
-    em->write_(s.range(pos, i)); // write everything up to (including) this squote
+    RYML_ASSERT_BASIC_(pos <= i+1);
+    em->write_(s.range(pos, ++i)); // write everything up to (including) this squote
     em->write_('\''); // write the squote again
     pos = i;
     return pos;
 }
 
 template<class Emitter>
-size_t emit_scalar_squo_esc_newl_(Emitter *em, csubstr s, size_t pos, size_t i, typename Emitter::indent_type ilevel)
+size_t emit_scalar_squo_esc_newl_(Emitter *em, csubstr s, size_t pos, size_t *C4_RESTRICT i, typename Emitter::indent_type ilevel)
 {
-    RYML_ASSERT_BASIC_(i < s.len);
-    RYML_ASSERT_BASIC_(s[i] == '\n');
-    RYML_ASSERT_BASIC_(pos <= i);
-    em->write_(s.range(pos, i));  // write everything up to (excluding) this newl
-    i = detail::emit_escaped_newlines_(em, s, i);
-    if(i < s.len)
+    RYML_ASSERT_BASIC_(*i < s.len);
+    RYML_ASSERT_BASIC_(s[*i] == '\n');
+    RYML_ASSERT_BASIC_(pos <= *i);
+    em->write_(s.range(pos, *i));  // write everything up to (excluding) this newl
+    *i = detail::emit_escaped_newlines_(em, s, *i);
+    if(*i < s.len)
         em->indent_(ilevel + 1);
-    pos = i+1;
+    pos = (*i)+1;
     return pos;
+}
+
+
+template<class Emitter>
+size_t emit_scalar_squo_esc_(Emitter *em, csubstr s, size_t pos, size_t *C4_RESTRICT i, typename Emitter::indent_type ilevel)
+{
+    RYML_ASSERT_BASIC_(*i < s.len);
+    RYML_ASSERT_BASIC_(s.str[*i] == '\n' || s.str[*i] == '\'');
+    switch(s.str[*i])
+    {
+    case '\n': return detail::emit_scalar_squo_esc_newl_(em, s, pos, i, ilevel);
+    case '\'': return detail::emit_scalar_squo_esc_squo_(em, s, pos, *i);
+    }
+    C4_UNREACHABLE(); // LCOV_EXCL_LINE
 }
 
 
 template<class Emitter>
 void emit_scalar_squo_nonewl_(Emitter *em, csubstr s)
 {
-    size_t pos = 0; // tracks the last character that was already written
     em->write_('\'');
-    void const *ptr;
-    while((ptr = memchr(s.str + pos, '\'', s.len - pos))) // NOLINT
+    size_t pos = 0; // tracks the last character that was already written
     {
-        size_t i = static_cast<size_t>(static_cast<const char*>(ptr) - s.str);
-        RYML_ASSERT_BASIC_(i < s.len);
-        pos = detail::emit_scalar_squo_esc_squo_(em, s, pos, i);
+        void const *ptr;
+        while((ptr = memchr(s.str + pos, '\'', s.len - pos))) // NOLINT
+        {
+            size_t i = static_cast<size_t>(static_cast<const char*>(ptr) - s.str);
+            RYML_ASSERT_BASIC_(i < s.len);
+            pos = detail::emit_scalar_squo_esc_squo_(em, s, pos, i);
+        }
     }
     // write remaining characters at the end of the string
     if(pos < s.len)
@@ -312,20 +326,32 @@ void emit_scalar_squo_nonewl_(Emitter *em, csubstr s)
 template<class Emitter>
 void emit_scalar_squo_(Emitter *em, csubstr s, typename Emitter::indent_type ilevel)
 {
-    size_t pos = 0; // tracks the last character that was already written
     em->write_('\'');
-    for(size_t i = 0; i < s.len; ++i)
+    size_t pos = 0; // tracks the last character that was already written
+    size_t i = 0;
+    // shorter scalars are checked faster one byte at a time
+    if(s.len >= swar_min_len_)
     {
-        if(s[i] == '\n')
+        while(i + swar_size_ <= s.len)
         {
-            pos = detail::emit_scalar_squo_esc_newl_(em, s, pos, i, ilevel);
-            i = pos - 1;
-        }
-        else if(s[i] == '\'')
-        {
-            pos = detail::emit_scalar_squo_esc_squo_(em, s, pos, i);
+            // skip a whole word when none of its bytes may need an escape
+            const swar_word mask = swar_squo_mask_emitter_(s.str + i);
+            if C4_LIKELY(!mask)
+            {
+                i += swar_size_;
+                continue;
+            }
+            // otherwise check only the flagged bytes
+            for(size_t start = i, end = i + swar_size_; i < end; ++i)
+            {
+                if(mask & (swar_flagged_byte_ << (8 * (i - start))))
+                    pos = emit_scalar_squo_esc_(em, s, pos, &i, ilevel); // changes i!
+            }
         }
     }
+    for( ; i < s.len; ++i)
+        if(s.str[i] == '\n' || s.str[i] == '\'')
+            pos = emit_scalar_squo_esc_(em, s, pos, &i, ilevel);
     // write remaining characters at the end of the string
     if(pos < s.len)
         em->write_(s.sub(pos));
