@@ -484,6 +484,87 @@ void emit_scalar_folded_(Emitter *em, csubstr s, typename Emitter::indent_type i
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 
+
+// not inlined: the other C0 controls are rare
+template<class Emitter>
+C4_NODISCARD C4_NO_INLINE size_t emit_json_write_scalar_c0ctrl_(Emitter *C4_RESTRICT em, csubstr s, size_t pos, size_t i)
+{
+    constexpr const char hexdigits[] = "0123456789abcdef";
+    const uint8_t curr = static_cast<uint8_t>(s.str[i]);
+    const char uesc[6] = {'\\', 'u', '0', '0', hexdigits[curr >> 4u], hexdigits[curr & 0xfu]};
+    em->write_(s.range(pos, i));
+    em->write_(csubstr(uesc, sizeof(uesc)));
+    return i + 1;
+}
+
+
+// always inlined: '"', '\\' and '\n' can be frequent, and a call costs
+// more than these two writes
+template<class Emitter>
+C4_NODISCARD C4_ALWAYS_INLINE size_t emit_json_write_scalar_esc_(Emitter *C4_RESTRICT em, csubstr s, size_t pos, size_t i)
+{
+    const uint8_t curr = static_cast<uint8_t>(s.str[i]);
+    RYML_ASSERT_BASIC_(curr < UINT8_C(0x20) || curr == '"' || curr == '\\');
+    csubstr esc;
+    switch(curr)
+    {
+    case '"' : esc = "\\\""; break;
+    case '\\': esc = "\\\\"; break;
+    case '\n': esc = "\\n"; break;
+    case '\t': esc = "\\t"; break;
+    case '\r': esc = "\\r"; break;
+    case '\b': esc = "\\b"; break;
+    case '\f': esc = "\\f"; break;
+    default:
+        return emit_json_write_scalar_c0ctrl_(em, s, pos, i); // the other C0 controls
+    }
+    em->write_(s.range(pos, i));
+    em->write_(esc);
+    return i + 1;
+}
+
+
+template<class Emitter>
+void emit_json_write_scalar_dquo_(Emitter *C4_RESTRICT em, csubstr s)
+{
+    em->write_('"');
+    size_t i = 0;
+    size_t pos = 0;
+    if(s.len >= swar_min_len_)
+    {
+        while(i + swar_size_ <= s.len)
+        {
+            // skip a whole word when none of its bytes may need an escape
+            const swar_word mask = swar_json_mask_(s.str + i);
+            if C4_LIKELY(!mask)
+            {
+                i += swar_size_;
+                continue;
+            }
+            // otherwise check only the flagged bytes
+            for(size_t start = i, end = i + swar_size_; i < end; ++i)
+            {
+                if(mask & (swar_flagged_byte_ << (8 * (i - start))))
+                    pos = emit_json_write_scalar_esc_(em, s, pos, i);
+            }
+        }
+    }
+    for( ; i < s.len; ++i)
+    {
+        const uint8_t curr = static_cast<uint8_t>(s.str[i]);
+        // RFC 8259 section 7 requires escaping only '"', '\\' and
+        // U+0000..U+001F. Everything else, including U+007F and all
+        // bytes >= 0x80, is written as is: UTF-8 is not validated here.
+        if C4_LIKELY(curr >= UINT8_C(0x20) && curr != '"' && curr != '\\')
+            continue;
+        pos = emit_json_write_scalar_esc_(em, s, pos, i);
+    }
+    if(pos < s.len)
+        em->write_(s.sub(pos));
+    em->write_('"');
+}
+
+
 template<class Emitter>
 C4_NODISCARD bool emit_json_maybe_write_naninf_(Emitter *em, csubstr s)
 {
@@ -540,61 +621,6 @@ write_inf_negative:
 write_nan:
     em->write_("\".nan\"");
     return true;
-}
-
-
-// always inlined: '"', '\\' and '\n' can be frequent, and a call costs
-// more than these two writes
-template<class Emitter>
-C4_NODISCARD C4_ALWAYS_INLINE size_t emit_json_write_scalar_esc_(Emitter *em, csubstr s, size_t pos, size_t i, csubstr esc)
-{
-    em->write_(s.range(pos, i));
-    em->write_(esc);
-    return i + 1;
-}
-
-// not inlined: the other C0 controls are rare
-template<class Emitter>
-C4_NODISCARD C4_NO_INLINE size_t emit_json_write_scalar_c0ctrl_(Emitter *em, csubstr s, size_t pos, size_t i)
-{
-    constexpr const char hexdigits[] = "0123456789abcdef";
-    const uint8_t curr = static_cast<uint8_t>(s.str[i]);
-    const char uesc[6] = {'\\', 'u', '0', '0', hexdigits[curr >> 4u], hexdigits[curr & 0xfu]};
-    return emit_json_write_scalar_esc_(em, s, pos, i, csubstr(uesc, sizeof(uesc)));
-}
-
-template<class Emitter>
-void emit_json_write_scalar_dquo_(Emitter *em, csubstr s)
-{
-    size_t pos = 0;
-    em->write_('"');
-    for(size_t i = 0; i < s.len; ++i)
-    {
-        const uint8_t curr = static_cast<uint8_t>(s.str[i]);
-        // RFC 8259 section 7 requires escaping only '"', '\\' and
-        // U+0000..U+001F. Everything else, including U+007F and all
-        // bytes >= 0x80, is written as is: UTF-8 is not validated here.
-        if C4_LIKELY(curr >= UINT8_C(0x20) && curr != '"' && curr != '\\')
-            continue;
-        // write everything up to (excluding) this char, then its escape
-        switch(curr)
-        {
-        case '"': pos = emit_json_write_scalar_esc_(em, s, pos, i, "\\\""); break;
-        case '\\': pos = emit_json_write_scalar_esc_(em, s, pos, i, "\\\\"); break;
-        case '\n': pos = emit_json_write_scalar_esc_(em, s, pos, i, "\\n"); break;
-        case '\t': pos = emit_json_write_scalar_esc_(em, s, pos, i, "\\t"); break;
-        case '\r': pos = emit_json_write_scalar_esc_(em, s, pos, i, "\\r"); break;
-        case '\b': pos = emit_json_write_scalar_esc_(em, s, pos, i, "\\b"); break;
-        case '\f': pos = emit_json_write_scalar_esc_(em, s, pos, i, "\\f"); break;
-        default: pos = emit_json_write_scalar_c0ctrl_(em, s, pos, i); break; // the other C0 controls
-        }
-    }
-    if(pos < s.len)
-    {
-        csubstr sub = s.sub(pos);
-        em->write_(sub);
-    }
-    em->write_('"');
 }
 
 
