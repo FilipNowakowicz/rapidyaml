@@ -308,6 +308,13 @@ void emit_scalar_squo_nonewl_(Emitter *em, csubstr s)
 {
     em->write_('\'');
     size_t pos = 0; // tracks the last character that was already written
+    if(s.len < swar_min_len_)
+    {
+        for(size_t i = 0; i < s.len; ++i)
+            if(s.str[i] == '\'')
+                pos = detail::emit_scalar_squo_esc_squo_(em, s, pos, i);
+    }
+    else
     {
         void const *ptr;
         while((ptr = memchr(s.str + pos, '\'', s.len - pos))) // NOLINT
@@ -315,6 +322,7 @@ void emit_scalar_squo_nonewl_(Emitter *em, csubstr s)
             size_t i = static_cast<size_t>(static_cast<const char*>(ptr) - s.str);
             RYML_ASSERT_BASIC_(i < s.len);
             pos = detail::emit_scalar_squo_esc_squo_(em, s, pos, i);
+            RYML_ASSERT_BASIC_(pos <= s.len);
         }
     }
     // write remaining characters at the end of the string
